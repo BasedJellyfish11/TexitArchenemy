@@ -20,9 +20,10 @@ public static class LLMChatService
     private const string API_URL = "https://openrouter.ai/api/v1/chat/completions";
     private const string KEY_INFO_URL = "https://openrouter.ai/api/v1/key";
 
-    // Models tried in order until one answers. All accept text + image input, so !ask stays
-    // multimodal. OpenRouter already fails over across upstream providers, but a model can still
-    // be down or slow, so we keep a cheap chain plus a short per-model timeout to move on quickly.
+    // Fallbacks for when Neon fails, times out, or this month's Neon budget is spent; tried in order
+    // until one answers. All accept text + image input, so !ask stays multimodal. OpenRouter already
+    // fails over across upstream providers, but a model can still be down or slow, so we keep a
+    // cheap chain plus a short per-model timeout to move on quickly.
     private static readonly string[] Models =
         ["z-ai/glm-5.3-flash", "qwen/qwen3.7-flash", "deepseek/deepseek-v4.1-flash"];
 
@@ -30,6 +31,8 @@ public static class LLMChatService
     private const int MAX_CONVERSATION_MESSAGES = 30;
     private const int DISCORD_MESSAGE_LIMIT = 2000;
     private const int PER_MODEL_TIMEOUT_SECONDS = 60;
+    // Neon reasons at length and can run dozens of searches for one question (over a minute is normal).
+    private const int NEON_TIMEOUT_SECONDS = 180;
     private const int CREDITS_TIMEOUT_SECONDS = 5;
     private const double EDIT_INTERVAL_SECONDS = 1.25;   // Discord allows ~5 message edits / 5s per channel
     private const int MAX_SOURCES_SHOWN = 4;
@@ -60,7 +63,7 @@ public static class LLMChatService
     // Handles a fresh !ask / !8ball command.
     public static async Task AnswerCommand(SocketCommandContext context, string question)
     {
-        List<object> conversation = [BuildUserMessage(question, context.Message.Attachments)];
+        List<ChatTurn> conversation = [new ChatTurn(false, question, context.Message.Attachments)];
         await RespondTo(context.Message, conversation);
     }
 
@@ -75,7 +78,7 @@ public static class LLMChatService
         if (repliedTo == null || repliedTo.Author.Id != context.Client.CurrentUser.Id)
             return false;
 
-        List<object>? conversation = await BuildConversationFromReplyChain(context);
+        List<ChatTurn>? conversation = await BuildConversationFromReplyChain(context);
         if (conversation == null)
             return false;
 
@@ -87,26 +90,26 @@ public static class LLMChatService
     // user !ask -> bot answer -> user reply -> ... -> triggering user reply
     // Returns null if the chain doesn't lead back to an !ask command, meaning
     // this is a reply to some other bot message and not an LLM conversation.
-    private static async Task<List<object>?> BuildConversationFromReplyChain(SocketCommandContext context)
+    private static async Task<List<ChatTurn>?> BuildConversationFromReplyChain(SocketCommandContext context)
     {
-        LinkedList<object> conversation = new();
+        LinkedList<ChatTurn> conversation = new();
         IMessage? current = context.Message;
 
         for (int i = 0; i < MAX_CONVERSATION_MESSAGES && current != null; i++)
         {
             if (current.Author.Id == context.Client.CurrentUser.Id)
             {
-                conversation.AddFirst(new { role = "assistant", content = StripFooters(current.Content) });
+                conversation.AddFirst(new ChatTurn(true, StripFooters(current.Content), []));
             }
             else if (TryStripAskPrefix(current.Content, out string question))
             {
                 // Found the root !ask command, the conversation is complete
-                conversation.AddFirst(BuildUserMessage(question, current.Attachments));
+                conversation.AddFirst(new ChatTurn(false, question, current.Attachments));
                 return conversation.ToList();
             }
             else
             {
-                conversation.AddFirst(BuildUserMessage(current.Content, current.Attachments));
+                conversation.AddFirst(new ChatTurn(false, current.Content, current.Attachments));
             }
 
             current = await GetRepliedToMessage(current, context.Channel);
@@ -148,12 +151,16 @@ public static class LLMChatService
         return false;
     }
 
-    // The models are multimodal: text-only messages use a plain string content, while messages
-    // with attachments use a list of typed parts (text + image_url/video_url).
-    private static object BuildUserMessage(string text, IEnumerable<IAttachment> attachments)
+    // OpenRouter's chat format. The models are multimodal: text-only messages use a plain string
+    // content, while messages with attachments use a list of typed parts (text + image_url/video_url).
+    private static object ToOpenRouterMessage(ChatTurn turn)
     {
+        if (turn.FromBot)
+            return new { role = "assistant", content = turn.Text };
+
+        string text = turn.Text;
         List<object> attachmentParts = [];
-        foreach (IAttachment attachment in attachments)
+        foreach (IAttachment attachment in turn.Attachments)
         {
             string contentType = attachment.ContentType ?? string.Empty;
             if (contentType.StartsWith("image/"))
@@ -173,7 +180,10 @@ public static class LLMChatService
         return new { role = "user", content = parts };
     }
 
-    private static async Task RespondTo(SocketUserMessage userMessage, List<object> conversation)
+    // A finished answer plus the money footer of whichever provider produced it.
+    private sealed record Answer(string Text, string? Footer);
+
+    private static async Task RespondTo(SocketUserMessage userMessage, List<ChatTurn> conversation)
     {
         if (!TryReserveRateLimitSlot())
         {
@@ -188,7 +198,7 @@ public static class LLMChatService
         IUserMessage reply = await userMessage.ReplyAsync(THINKING_PLACEHOLDER);
         try
         {
-            string? answer = await StreamAnswer(conversation, reply);
+            Answer? answer = await StreamAnswer(conversation, reply);
             await Finalize(reply, answer);
         }
         catch (Exception e)
@@ -200,19 +210,17 @@ public static class LLMChatService
 
     // Puts the finished answer on screen: the first chunk replaces the placeholder, any overflow
     // past Discord's 2000-char limit follows as extra messages.
-    private static async Task Finalize(IUserMessage reply, string? answer)
+    private static async Task Finalize(IUserMessage reply, Answer? answer)
     {
-        if (string.IsNullOrWhiteSpace(answer))
+        if (answer == null || string.IsNullOrWhiteSpace(answer.Text))
         {
             await SafeEdit(reply, "None of the LLMs answered, try again later.");
             return;
         }
 
-        string? creditsFooter = await FetchCreditsFooter();
-        if (creditsFooter != null)
-            answer = $"{answer}\n{creditsFooter}";
+        string text = answer.Footer != null ? $"{answer.Text}\n{answer.Footer}" : answer.Text;
 
-        IReadOnlyList<string> chunks = SplitForDiscord(answer);
+        IReadOnlyList<string> chunks = SplitForDiscord(text);
         await SafeEdit(reply, chunks[0]);
         for (int i = 1; i < chunks.Count; i++)
             await reply.Channel.SendMessageAsync(chunks[i], messageReference: new MessageReference(reply.Id));
@@ -280,18 +288,98 @@ public static class LLMChatService
         return chunks;
     }
 
-    private static async Task<string?> StreamAnswer(List<object> conversation, IUserMessage reply)
+    private static async Task<Answer?> StreamAnswer(List<ChatTurn> conversation, IUserMessage reply)
     {
-        List<object> messages = [new { role = "system", content = SYSTEM_PROMPT }, .. conversation];
+        if (await NeonClient.BudgetLeft() > 0)
+        {
+            Answer? neonAnswer = await TryStreamNeon(conversation, reply);
+            if (neonAnswer != null)
+                return neonAnswer;
+        }
+        else
+        {
+            await ArchenemyLogger.Log($"{NeonClient.MODEL} budget for this month is spent, using OpenRouter", "Discord");
+        }
+
+        List<object> messages = [new { role = "system", content = SYSTEM_PROMPT }, .. conversation.Select(ToOpenRouterMessage)];
 
         foreach (string model in Models)
         {
             string? answer = await TryStreamModel(model, messages, reply);
             if (!string.IsNullOrWhiteSpace(answer))
-                return answer;
+                return new Answer(answer, await FetchCreditsFooter());
         }
 
         return null;
+    }
+
+    // Any failure (refused request, timeout, network error, empty answer) returns null so the
+    // OpenRouter chain takes over instead of the command failing.
+    private static async Task<Answer?> TryStreamNeon(List<ChatTurn> conversation, IUserMessage reply)
+    {
+        await ArchenemyLogger.Log($"Asking {NeonClient.MODEL}", "Discord");
+        NeonStream stream = new();
+
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(NEON_TIMEOUT_SECONDS));
+        try
+        {
+            using HttpResponseMessage? response = await NeonClient.StartStream(SYSTEM_PROMPT, conversation, timeout.Token);
+            if (response == null)
+                return null;
+
+            await using Stream body = await response.Content.ReadAsStreamAsync(timeout.Token);
+            using StreamReader reader = new(body);
+            LiveReply live = new(reply);
+
+            while (await reader.ReadLineAsync(timeout.Token) is { } line)
+            {
+                if (!line.StartsWith("data:", StringComparison.Ordinal))
+                    continue;
+
+                string payload = line[5..].Trim();
+                if (payload is "[DONE]")
+                    break;
+
+                NeonClient.ApplyEvent(payload, stream);
+                await live.Show(stream.Text.Length > 0 ? stream.Text.ToString() : NeonStatusLine(stream));
+            }
+        }
+        catch (Exception e)
+        {
+            // Google may still bill an interrupted answer, but it never reports the usage, so the
+            // budget can't count it.
+            await ArchenemyLogger.Log($"Model {NeonClient.MODEL} failed: {e.Message}", "Discord");
+            return null;
+        }
+
+        if (stream.Error != null)
+            await ArchenemyLogger.Log($"Model {NeonClient.MODEL} reported an error: {stream.Error}", "Discord");
+
+        double budgetLeft = stream.Usage != null
+            ? await NeonClient.RecordUsage(stream.Usage)
+            : await NeonClient.BudgetLeft();
+
+        string answer = stream.Text.ToString().Trim();
+        if (answer.Length == 0)
+            return null;
+
+        IReadOnlyList<SourceLink> sources = await NeonClient.ResolveSources(stream.Citations, MAX_SOURCES_SHOWN);
+        string footer = $"-# 💰 ${Math.Max(0, budgetLeft).ToString("0.00", CultureInfo.InvariantCulture)} of this month's Neon budget left";
+        return new Answer(AppendSources(answer, sources), footer);
+    }
+
+    private static string NeonStatusLine(NeonStream stream)
+    {
+        if (stream.Searches == 0 && stream.PagesRead == 0)
+            return THINKING_PLACEHOLDER;
+
+        List<string> activity = [];
+        if (stream.Searches > 0)
+            activity.Add($"{stream.Searches} search{(stream.Searches == 1 ? "" : "es")}");
+        if (stream.PagesRead > 0)
+            activity.Add($"{stream.PagesRead} page{(stream.PagesRead == 1 ? "" : "s")} read");
+
+        return $"🔍 Researching… ({string.Join(", ", activity)} so far)";
     }
 
     private static async Task<string?> TryStreamModel(string model, List<object> messages, IUserMessage reply)
@@ -335,8 +423,7 @@ public static class LLMChatService
         StringBuilder content = new();
         List<string> sources = [];
         bool searching = false;
-        string shown = THINKING_PLACEHOLDER;
-        DateTime lastEdit = DateTime.MinValue;
+        LiveReply live = new(reply);
 
         while (await reader.ReadLineAsync(token) is { } line)
         {
@@ -351,17 +438,29 @@ public static class LLMChatService
 
             // The answer text arrives only at the very end (after a long reasoning + search phase),
             // so show a live status until it does, then switch to the answer as it streams in.
-            string view = content.Length > 0 ? content.ToString() : StatusLine(searching, sources.Count);
+            await live.Show(content.Length > 0 ? content.ToString() : StatusLine(searching, sources.Count));
+        }
+
+        string answer = StripThink(content.ToString()).Trim();
+        List<SourceLink> labelled = sources.Select(url => new SourceLink(HostOf(url), url)).ToList();
+        return answer.Length == 0 ? null : AppendSources(answer, labelled);
+    }
+
+    // Shows streamed text in the placeholder reply, throttled to Discord's message-edit rate limit.
+    private sealed class LiveReply(IUserMessage reply)
+    {
+        private string shown = THINKING_PLACEHOLDER;
+        private DateTime lastEdit = DateTime.MinValue;
+
+        public async Task Show(string view)
+        {
             if (view == shown || DateTime.UtcNow - lastEdit < TimeSpan.FromSeconds(EDIT_INTERVAL_SECONDS))
-                continue;
+                return;
 
             await SafeEdit(reply, Truncate(view, DISCORD_MESSAGE_LIMIT));
             shown = view;
             lastEdit = DateTime.UtcNow;
         }
-
-        string answer = StripThink(content.ToString()).Trim();
-        return answer.Length == 0 ? null : AppendSources(answer, sources);
     }
 
     // Applies one SSE chunk: appends any answer text and collects web-search citation URLs.
@@ -400,7 +499,7 @@ public static class LLMChatService
             ? $"🔍 Searching the web… ({sourceCount} source{(sourceCount == 1 ? "" : "s")} so far)"
             : THINKING_PLACEHOLDER;
 
-    private static string AppendSources(string answer, List<string> sources)
+    private static string AppendSources(string answer, IReadOnlyList<SourceLink> sources)
     {
         if (sources.Count == 0)
             return answer;
@@ -409,15 +508,11 @@ public static class LLMChatService
         return $"{answer}\n-# 🔎 {links}";
     }
 
-    // Shows the source as its host name, linked, with the URL in angle brackets so Discord doesn't
-    // expand a preview embed for every citation.
-    private static string FormatSourceLink(string url)
-    {
-        string host = Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed)
-            ? parsed.Host.Replace("www.", "")
-            : url;
-        return $"[{host}](<{url}>)";
-    }
+    // The URL goes in angle brackets so Discord doesn't expand a preview embed for every citation.
+    private static string FormatSourceLink(SourceLink source) => $"[{source.Label}](<{source.Url}>)";
+
+    private static string HostOf(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) ? parsed.Host.Replace("www.", "") : url;
 
     private static string BuildRequestJson(string model, List<object> messages) =>
         JsonSerializer.Serialize(new
