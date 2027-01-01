@@ -29,27 +29,46 @@ public sealed class NeonStream
     public string? Error { get; set; }
 }
 
-public sealed record NeonUsage(long InputTokens, long OutputTokens, long ThoughtTokens, long ToolUseTokens, int Searches);
+public sealed record NeonUsage(
+    long InputTokens,
+    long CachedTokens,
+    long OutputTokens,
+    long ThoughtTokens,
+    long ToolUseTokens,
+    int Searches);
+
+public sealed record CreditGrant(DateOnly IssuedOn, DateOnly ExpiresOn, double RemainingUsd);
+
+public sealed record CreditLedger(
+    int NextGrantIndex,
+    List<CreditGrant> Grants,
+    string SearchMonth,
+    int MonthSearches);
 
 // Gemini Neon through Google's Interactions API, with Google Search and page reading enabled.
-// Spend is tracked locally against Google's monthly Developer Program credit.
+// Promotional credits are tracked locally as a rolling FIFO ledger against Google's monthly grants.
 public static class NeonClient
 {
     public const string MODEL = "gemini-4-neon";
     private const string API_URL = "https://generativelanguage.googleapis.com/v1beta/interactions";
     private const string API_REVISION = "2026-05-20";
 
-    // Google AI Pro grants $10 of Cloud credit a month. Once it's spent, requests drain the small
-    // prepaid balance, and at $0 Google stops applying credits at all until someone tops it up by
-    // hand. Stopping a little short keeps Neon working every month.
-    private const double MONTHLY_BUDGET_USD = 9.50;
+    // Google AI Pro grants $10 of Cloud credit on the monthly anniversary of the first claim;
+    // each grant lasts 12 months and is consumed FIFO. Stop $0.50 short of $0 so requests never
+    // drain the prepaid balance (at $0 prepaid, Google stops applying credits with HTTP 402).
+    private static readonly DateOnly FirstGrantDate = new(2026, 12, 30);
+    private const double MONTHLY_GRANT_USD = 10.00;
+    public const double PREPAY_RESERVE_USD = 0.50;
 
-    // USD per million tokens; thinking tokens bill as output. Cached input is counted at the full
-    // input rate, which slightly overestimates spend and so keeps the budget on the safe side.
+    // USD per million tokens; thinking tokens bill as output, implicit cache hits bill at 5%.
     private const double INPUT_PRICE_PER_MILLION = 3.00;
+    private const double CACHED_INPUT_PRICE_PER_MILLION = 0.15;
     private const double OUTPUT_PRICE_PER_MILLION = 15.00;
     private const int FREE_SEARCHES_PER_MONTH = 5000;
     private const double PRICE_PER_PAID_SEARCH = 0.014;
+
+    // Google Cloud Billing cycles and AI Studio monthly quotas follow US Pacific time.
+    private static readonly TimeZoneInfo BillingTimeZone = FindBillingTimeZone();
 
     // Inline attachments share Google's 20 MB request cap with the text.
     private const long MAX_INLINE_BYTES = 15 * 1024 * 1024;
@@ -268,6 +287,7 @@ public static class NeonClient
 
         return new NeonUsage(
             ReadLong(usage, "total_input_tokens"),
+            ReadLong(usage, "total_cached_tokens"),
             ReadLong(usage, "total_output_tokens"),
             ReadLong(usage, "total_thought_tokens"),
             ReadLong(usage, "total_tool_use_tokens"),
@@ -304,12 +324,13 @@ public static class NeonClient
         return new SourceLink(label, citation.Url);
     }
 
-    public static async Task<double> BudgetLeft()
+    public static async Task<double> CreditsLeft()
     {
         await UsageGate.WaitAsync();
         try
         {
-            return MONTHLY_BUDGET_USD - (await LoadUsage()).CostUsd;
+            CreditLedger synced = SyncLedger(await LoadLedger(), BillingToday());
+            return CreditsTotal(synced);
         }
         finally
         {
@@ -317,29 +338,21 @@ public static class NeonClient
         }
     }
 
-    // Adds one answer's cost to this month's total and returns the budget left.
+    // Deducts one answer's cost from the oldest active grants and returns total credits left.
     public static async Task<double> RecordUsage(NeonUsage usage)
     {
         await UsageGate.WaitAsync();
         try
         {
-            MonthlyUsage month = await LoadUsage();
+            CreditLedger ledger = await LoadLedger();
+            (CreditLedger updated, double cost, double left) = ApplyUsage(ledger, usage, BillingToday());
+            await SaveLedger(updated);
 
-            double tokenCost = (usage.InputTokens + usage.ToolUseTokens) * INPUT_PRICE_PER_MILLION / 1_000_000
-                               + (usage.OutputTokens + usage.ThoughtTokens) * OUTPUT_PRICE_PER_MILLION / 1_000_000;
-            int searchesAfter = month.Searches + usage.Searches;
-            int newlyPaidSearches = Math.Max(0, searchesAfter - FREE_SEARCHES_PER_MONTH)
-                                    - Math.Max(0, month.Searches - FREE_SEARCHES_PER_MONTH);
-            double cost = tokenCost + newlyPaidSearches * PRICE_PER_PAID_SEARCH;
-
-            MonthlyUsage updated = month with { CostUsd = month.CostUsd + cost, Searches = searchesAfter };
-            await SaveUsage(updated);
-
-            double left = MONTHLY_BUDGET_USD - updated.CostUsd;
             await ArchenemyLogger.Log(
-                $"{MODEL} usage: {usage.InputTokens} in, {usage.OutputTokens}+{usage.ThoughtTokens} out (answer+thinking), " +
+                $"{MODEL} usage: {usage.InputTokens} in ({usage.CachedTokens} cached), " +
+                $"{usage.OutputTokens}+{usage.ThoughtTokens} out (answer+thinking), " +
                 $"{usage.Searches} searches, ${cost.ToString("0.0000", CultureInfo.InvariantCulture)}; " +
-                $"${left.ToString("0.00", CultureInfo.InvariantCulture)} of this month's budget left", "Discord");
+                $"~${left.ToString("0.00", CultureInfo.InvariantCulture)} in Neon credits left", "Discord");
             return left;
         }
         finally
@@ -348,33 +361,122 @@ public static class NeonClient
         }
     }
 
-    private sealed record MonthlyUsage(string Month, double CostUsd, int Searches);
-
-    private static string CurrentMonth() => DateTime.UtcNow.ToString("yyyy-MM", CultureInfo.InvariantCulture);
-
-    private static async Task<MonthlyUsage> LoadUsage()
+    // Drops expired grants, adds any monthly grants due up through today, and resets the
+    // calendar-month free search counter on a new billing month.
+    public static CreditLedger SyncLedger(CreditLedger ledger, DateOnly today)
     {
-        MonthlyUsage fresh = new(CurrentMonth(), 0, 0);
+        List<CreditGrant> active = ledger.Grants
+            .Where(grant => grant.ExpiresOn > today && grant.RemainingUsd > 1e-9)
+            .ToList();
+
+        int nextGrantIndex = ledger.NextGrantIndex;
+        while (true)
+        {
+            DateOnly issuedOn = FirstGrantDate.AddMonths(nextGrantIndex);
+            if (issuedOn > today)
+                break;
+
+            DateOnly expiresOn = issuedOn.AddYears(1);
+            if (expiresOn > today)
+                active.Add(new CreditGrant(issuedOn, expiresOn, MONTHLY_GRANT_USD));
+            nextGrantIndex++;
+        }
+
+        string currentSearchMonth = today.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+        int monthSearches = ledger.SearchMonth == currentSearchMonth ? ledger.MonthSearches : 0;
+
+        return new CreditLedger(nextGrantIndex, active, currentSearchMonth, monthSearches);
+    }
+
+    public static double CalculateCost(NeonUsage usage, int searchesBefore)
+    {
+        long cachedInputTokens = Math.Min(usage.CachedTokens, usage.InputTokens);
+        long freshInputTokens = usage.InputTokens - cachedInputTokens;
+        double tokenCost = (freshInputTokens + usage.ToolUseTokens) * INPUT_PRICE_PER_MILLION / 1_000_000
+                           + cachedInputTokens * CACHED_INPUT_PRICE_PER_MILLION / 1_000_000
+                           + (usage.OutputTokens + usage.ThoughtTokens) * OUTPUT_PRICE_PER_MILLION / 1_000_000;
+
+        int searchesAfter = searchesBefore + usage.Searches;
+        int newlyPaidSearches = Math.Max(0, searchesAfter - FREE_SEARCHES_PER_MONTH)
+                                - Math.Max(0, searchesBefore - FREE_SEARCHES_PER_MONTH);
+        return tokenCost + newlyPaidSearches * PRICE_PER_PAID_SEARCH;
+    }
+
+    public static (CreditLedger Updated, double CostUsd, double CreditsLeftUsd) ApplyUsage(
+        CreditLedger ledger, NeonUsage usage, DateOnly today)
+    {
+        CreditLedger synced = SyncLedger(ledger, today);
+        double cost = CalculateCost(usage, synced.MonthSearches);
+
+        double remainingCost = cost;
+        List<CreditGrant> remainingGrants = [];
+        foreach (CreditGrant grant in synced.Grants.OrderBy(g => g.ExpiresOn))
+        {
+            if (remainingCost <= 0)
+            {
+                remainingGrants.Add(grant);
+                continue;
+            }
+
+            double deducted = Math.Min(grant.RemainingUsd, remainingCost);
+            remainingCost -= deducted;
+            double left = grant.RemainingUsd - deducted;
+            if (left > 1e-9)
+                remainingGrants.Add(grant with { RemainingUsd = left });
+        }
+
+        CreditLedger updated = synced with
+        {
+            Grants = remainingGrants,
+            MonthSearches = synced.MonthSearches + usage.Searches
+        };
+        return (updated, cost, CreditsTotal(updated));
+    }
+
+    private static double CreditsTotal(CreditLedger ledger) => ledger.Grants.Sum(g => g.RemainingUsd);
+
+    private static TimeZoneInfo FindBillingTimeZone()
+    {
+        try
+        {
+            return TimeZoneInfo.FindSystemTimeZoneById("America/Los_Angeles");
+        }
+        catch (TimeZoneNotFoundException)
+        {
+            return TimeZoneInfo.Utc;
+        }
+    }
+
+    private static DateOnly BillingToday() =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, BillingTimeZone));
+
+    private static async Task<CreditLedger> LoadLedger()
+    {
+        CreditLedger fresh = new(0, [], "", 0);
         if (!File.Exists(UsageFile))
             return fresh;
 
         try
         {
-            MonthlyUsage? saved = JsonSerializer.Deserialize<MonthlyUsage>(await File.ReadAllTextAsync(UsageFile));
-            return saved != null && saved.Month == fresh.Month ? saved : fresh;
+            CreditLedger? saved = JsonSerializer.Deserialize<CreditLedger>(await File.ReadAllTextAsync(UsageFile));
+            if (saved?.Grants != null)
+                return saved;
+
+            await ArchenemyLogger.Log($"Unrecognized ledger format in {UsageFile}, rebuilding from grant schedule", "Discord");
+            return fresh;
         }
         catch (Exception e)
         {
-            await ArchenemyLogger.Log($"Reading {UsageFile} failed, counting this month from $0: {e.Message}", "Discord");
+            await ArchenemyLogger.Log($"Reading {UsageFile} failed, rebuilding from grant schedule: {e.Message}", "Discord");
             return fresh;
         }
     }
 
-    private static async Task SaveUsage(MonthlyUsage usage)
+    private static async Task SaveLedger(CreditLedger ledger)
     {
-        // Written to a temp file first so a crash mid-write can't leave a half-written total behind.
+        // Written to a temp file first so a crash mid-write can't leave a half-written ledger behind.
         string temp = UsageFile + ".tmp";
-        await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(usage));
+        await File.WriteAllTextAsync(temp, JsonSerializer.Serialize(ledger));
         File.Move(temp, UsageFile, overwrite: true);
     }
 

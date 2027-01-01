@@ -20,7 +20,7 @@ public static class LLMChatService
     private const string API_URL = "https://openrouter.ai/api/v1/chat/completions";
     private const string KEY_INFO_URL = "https://openrouter.ai/api/v1/key";
 
-    // Fallbacks for when Neon fails, times out, or this month's Neon budget is spent; tried in order
+    // Fallbacks for when Neon fails, times out, or Neon credits reach the prepay reserve; tried in order
     // until one answers. All accept text + image input, so !ask stays multimodal. OpenRouter already
     // fails over across upstream providers, but a model can still be down or slow, so we keep a
     // cheap chain plus a short per-model timeout to move on quickly.
@@ -290,7 +290,8 @@ public static class LLMChatService
 
     private static async Task<Answer?> StreamAnswer(List<ChatTurn> conversation, IUserMessage reply)
     {
-        if (await NeonClient.BudgetLeft() > 0)
+        double creditsLeft = await NeonClient.CreditsLeft();
+        if (creditsLeft > NeonClient.PREPAY_RESERVE_USD)
         {
             Answer? neonAnswer = await TryStreamNeon(conversation, reply);
             if (neonAnswer != null)
@@ -298,7 +299,9 @@ public static class LLMChatService
         }
         else
         {
-            await ArchenemyLogger.Log($"{NeonClient.MODEL} budget for this month is spent, using OpenRouter", "Discord");
+            await ArchenemyLogger.Log(
+                $"{NeonClient.MODEL} credits reached the ${NeonClient.PREPAY_RESERVE_USD.ToString("0.00", CultureInfo.InvariantCulture)} reserve " +
+                $"(${creditsLeft.ToString("0.00", CultureInfo.InvariantCulture)} left), using OpenRouter", "Discord");
         }
 
         List<object> messages = [new { role = "system", content = SYSTEM_PROMPT }, .. conversation.Select(ToOpenRouterMessage)];
@@ -355,16 +358,16 @@ public static class LLMChatService
         if (stream.Error != null)
             await ArchenemyLogger.Log($"Model {NeonClient.MODEL} reported an error: {stream.Error}", "Discord");
 
-        double budgetLeft = stream.Usage != null
+        double creditsLeft = stream.Usage != null
             ? await NeonClient.RecordUsage(stream.Usage)
-            : await NeonClient.BudgetLeft();
+            : await NeonClient.CreditsLeft();
 
         string answer = stream.Text.ToString().Trim();
         if (answer.Length == 0)
             return null;
 
         IReadOnlyList<SourceLink> sources = await NeonClient.ResolveSources(stream.Citations, MAX_SOURCES_SHOWN);
-        string footer = $"-# 💰 ${Math.Max(0, budgetLeft).ToString("0.00", CultureInfo.InvariantCulture)} of this month's Neon budget left";
+        string footer = $"-# 💰 ~${Math.Max(0, creditsLeft).ToString("0.00", CultureInfo.InvariantCulture)} in Neon credits left";
         return new Answer(AppendSources(answer, sources), footer);
     }
 
